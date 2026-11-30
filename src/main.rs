@@ -7,6 +7,8 @@ mod claude_estimate;
 mod claude_web;
 mod codex_estimate;
 mod config;
+#[cfg(windows)]
+mod dpi;
 mod estimate;
 mod estimate_history;
 mod limits;
@@ -147,6 +149,10 @@ struct App {
 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, config: Config, config_error: Option<String>) -> Self {
+        #[cfg(windows)]
+        if let Some(hwnd) = hwnd(cc) {
+            dpi::install(hwnd);
+        }
         let providers: Vec<Provider> = Provider::ALL
             .into_iter()
             .filter(|p| config.enabled(*p))
@@ -742,9 +748,9 @@ fn spawn_auto_update(ctx: egui::Context, restart: Arc<AtomicBool>) {
 }
 
 #[cfg(windows)]
-fn hwnd(frame: &eframe::Frame) -> Option<isize> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match frame.window_handle().ok()?.as_raw() {
+fn hwnd(window: &impl raw_window_handle::HasWindowHandle) -> Option<isize> {
+    use raw_window_handle::RawWindowHandle;
+    match window.window_handle().ok()?.as_raw() {
         RawWindowHandle::Win32(win) => Some(win.hwnd.get()),
         _ => None,
     }
@@ -872,50 +878,23 @@ fn apply_window_style(_frame: &eframe::Frame, _opacity: u32) {}
 /// the window is visible.
 #[cfg(windows)]
 fn settle_window(frame: &eframe::Frame) -> bool {
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct MonitorInfo {
-        size: u32,
-        monitor: Rect,
-        work: Rect,
-        flags: u32,
-    }
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn IsWindowVisible(hwnd: isize) -> i32;
-        fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
-        fn MonitorFromRect(rect: *const Rect, flags: u32) -> isize;
-        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
-    }
-    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindowVisible};
 
     let Some(hwnd) = hwnd(frame) else {
         return true;
     };
     unsafe {
-        if IsWindowVisible(hwnd) == 0 {
+        if IsWindowVisible(hwnd as HWND) == 0 {
             return false;
         }
         watch_taskbar(hwnd);
-        let mut r = Rect::default();
-        let mut info = MonitorInfo {
-            size: size_of::<MonitorInfo>() as u32,
-            ..Default::default()
-        };
+        let mut r = RECT::default();
         let mut flags = SWP_NOSIZE | SWP_NOACTIVATE;
         let (mut x, mut y) = (r.left, r.top);
-        if GetWindowRect(hwnd, &mut r) != 0
-            && GetMonitorInfoW(MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+        if GetWindowRect(hwnd as HWND, &mut r) != 0
+            && let Some(work) = dpi::work_area(&r)
         {
-            let work = info.work;
             x = r.left.min(work.right - (r.right - r.left)).max(work.left);
             y = r.top.min(work.bottom - (r.bottom - r.top)).max(work.top);
         } else {
@@ -2126,9 +2105,14 @@ impl eframe::App for App {
         // Cheap and idempotent; re-applied every frame because winit rewrites the
         // window styles whenever its own flags change (focus, level, visibility).
         apply_window_style(frame, self.opacity);
+        // Defer content sizing and work-area placement while Windows moves the widget.
+        #[cfg(windows)]
+        let dragging = hwnd(frame).is_some_and(dpi::moving);
+        #[cfg(not(windows))]
+        let dragging = false;
         let ctx = root.ctx().clone();
         ctx.request_repaint_after(until_next_minute().min(Duration::from_secs(30)));
-        if !self.settled {
+        if !self.settled && !dragging {
             self.settled = settle_window(frame);
             if !self.settled {
                 ctx.request_repaint();
@@ -2187,7 +2171,8 @@ impl eframe::App for App {
             // Start on the press itself. Windows' move loop starts from wherever the
             // cursor is when it takes over and keeps that offset, so waiting for
             // egui's drag threshold left the window trailing the cursor.
-            if pressed_on_background(&ctx, &bg) {
+            let starting_drag = pressed_on_background(&ctx, &bg);
+            if starting_drag {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             }
             #[cfg(not(windows))]
@@ -2277,7 +2262,7 @@ impl eframe::App for App {
                 (size.y + margin.sum().y).min(1200.0),
             );
             let current = ctx.viewport_rect().size();
-            if (wanted - current).abs().max_elem() > 1.5 {
+            if !dragging && !starting_drag && (wanted - current).abs().max_elem() > 1.5 {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(wanted));
                 // The card grows downwards as data arrives (or on zoom), which can
                 // push it past the screen edge, so re-check placement next frame.
@@ -2906,6 +2891,24 @@ fn message_box(text: &str, is_err: bool) {
 mod display_tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn dragging_from_the_margin_defers_content_sizing_until_release() {
+        for minimized in [false, true] {
+            let ctx = widget_ctx();
+            let (mut app, _, _) = App::for_test(vec![]);
+            app.minimized = minimized;
+            let size = Vec2::new(WIDTH, 50.0);
+            let start = Pos2::new(35.0, 1.0);
+            let mut draw = |events| ui_commands(&ctx, &mut app, size, events);
+            let resizes = |cmd: &ViewportCommand| matches!(cmd, ViewportCommand::InnerSize(_));
+            assert!(draw(vec![]).iter().any(resizes));
+            let drag = draw(vec![egui::Event::PointerMoved(start), primary(start, true)]);
+            assert!(drag.contains(&ViewportCommand::StartDrag));
+            assert!(!drag.iter().any(resizes));
+            assert!(draw(vec![primary(start, false)]).iter().any(resizes));
+        }
+    }
 
     #[test]
     fn weekly_reset_is_a_countdown_unless_the_date_is_asked_for() {
