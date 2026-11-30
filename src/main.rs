@@ -43,7 +43,6 @@ const MINI_MARGIN_Y: i8 = 6;
 const MINIMIZED_KEY: &str = "minimized";
 const RATIOS_KEY: &str = "ratios";
 const HIDDEN_KEY: &str = "hidden";
-const SHOWN_KEY: &str = "shown";
 const SWITCH_SECS: f32 = 0.35;
 const FADE: f32 = 0.65;
 /// Size presets in the right-click menu, applied as egui's zoom factor on top of
@@ -98,32 +97,15 @@ impl Slot {
         !absent && (self.meters.is_some() || self.error.is_some())
     }
 
-    /// True when Antigravity has no usable login yet (missing, expired, or
-    /// rejected, with no prior quota reading).
-    fn antigravity_unauthenticated(&self) -> bool {
-        self.meters.is_none()
-            && self.error.as_ref().is_none_or(|e| {
-                matches!(
-                    e.problem,
-                    Problem::NotAvailable | Problem::TokenExpired | Problem::TokenRejected
-                )
-            })
-    }
-
     /// Primary windows share the header; scoped caps and spend stay in the tooltip.
-    fn windows(&self, provider: Provider) -> Vec<&Meter> {
+    fn windows(&self) -> Vec<&Meter> {
         if !self.personal {
             return Vec::new();
         }
-        let meters = self
-            .meters
+        self.meters
             .iter()
             .flatten()
-            .filter(|m| m.unit == Unit::Percent && m.total > 0.0);
-        if provider == Provider::Antigravity {
-            return antigravity_windows(meters.collect());
-        }
-        meters
+            .filter(|m| m.unit == Unit::Percent && m.total > 0.0)
             .filter(|m| matches!(m.label.as_deref(), Some("5h" | "week" | "wk" | "mo")))
             .collect()
     }
@@ -147,9 +129,6 @@ struct App {
     logos: HashMap<Provider, egui::TextureHandle>,
     ratios: HashMap<String, limits::Ratio>,
     hidden: HashSet<String>,
-    /// Providers explicitly ticked in Show even when hidden by default (such as
-    /// Antigravity with no valid login).
-    force_shown: HashSet<String>,
     restart: Arc<AtomicBool>,
     /// Services whose token is being refreshed, so a second click does not
     /// start another run.
@@ -204,10 +183,6 @@ impl App {
             .storage
             .and_then(|s| eframe::get_value(s, HIDDEN_KEY))
             .unwrap_or_default();
-        let force_shown = cc
-            .storage
-            .and_then(|s| eframe::get_value(s, SHOWN_KEY))
-            .unwrap_or_default();
 
         let slots = providers
             .iter()
@@ -234,7 +209,6 @@ impl App {
             logos: load_logos(&cc.egui_ctx),
             ratios,
             hidden,
-            force_shown,
             restart,
             refreshing: Arc::default(),
             opacity,
@@ -263,7 +237,6 @@ impl App {
             refresh_tx,
             ratios: HashMap::new(),
             hidden: HashSet::new(),
-            force_shown: HashSet::new(),
             restart: Arc::new(AtomicBool::new(false)),
             refreshing: Arc::default(),
             opacity: 100,
@@ -508,14 +481,10 @@ impl App {
     /// first this session (0 or 1).
     fn binding(&self, p: Provider) -> Option<usize> {
         let slot = self.slots.get(&p)?;
-        let windows = slot.windows(p);
+        let windows = slot.windows();
         let [five_hour, week] = windows.as_slice() else {
             return None;
         };
-        if p == Provider::Antigravity {
-            return (header_period(five_hour) == Some("5h") && header_period(week) == Some("wk"))
-                .then(|| limits::binding(five_hour, week, None));
-        }
         if five_hour.label.as_deref() != Some("5h")
             || !matches!(week.label.as_deref(), Some("week" | "wk"))
         {
@@ -528,52 +497,21 @@ impl App {
         Some(limits::binding(five_hour, week, k))
     }
 
-    /// Services with an active account or reading, in display order.
+    /// The services the account has, in display order. These are listed in the
+    /// menu, ticked or not.
     fn found(&self) -> Vec<Provider> {
         self.providers
             .iter()
             .copied()
-            .filter(|p| {
-                self.slots.get(p).is_some_and(|s| {
-                    s.visible() && (*p != Provider::Antigravity || !s.antigravity_unauthenticated())
-                })
-            })
+            .filter(|p| self.slots.get(p).is_some_and(Slot::visible))
             .collect()
     }
 
-    /// Services listed under Show: every found service, plus Antigravity once
-    /// checked so it can be toggled on even without a valid login.
-    fn available(&self) -> Vec<Provider> {
-        self.providers
-            .iter()
-            .copied()
-            .filter(|p| {
-                self.slots.get(p).is_some_and(|s| {
-                    s.visible()
-                        || (*p == Provider::Antigravity
-                            && (s.updated.is_some() || s.error.is_some()))
-                })
-            })
-            .collect()
-    }
-
-    /// Services currently visible in the widget.
+    /// The found services the user has not unticked.
     fn shown(&self) -> Vec<Provider> {
-        self.available()
-            .into_iter()
-            .filter(|&p| self.is_shown(p))
-            .collect()
-    }
-
-    fn is_shown(&self, p: Provider) -> bool {
-        let Some(slot) = self.slots.get(&p) else {
-            return false;
-        };
-        if p == Provider::Antigravity && slot.antigravity_unauthenticated() {
-            (slot.updated.is_some() || slot.error.is_some()) && self.force_shown.contains(p.name())
-        } else {
-            slot.visible() && !self.hidden.contains(p.name())
-        }
+        let mut found = self.found();
+        found.retain(|p| !self.hidden.contains(p.name()));
+        found
     }
 
     /// What the widget says when it has no service to show, in the full and the
@@ -588,7 +526,7 @@ impl App {
             )
         } else if self.all_fetched() {
             (
-                "No usage found. Sign in with gh, claude, codex or agy and refresh.",
+                "No usage found. Sign in with gh, claude or codex and refresh.",
                 "No plans found",
             )
         } else {
@@ -597,21 +535,8 @@ impl App {
     }
 
     fn toggle(&mut self, p: Provider) {
-        let antigravity_unauth = p == Provider::Antigravity
-            && self
-                .slots
-                .get(&p)
-                .is_some_and(Slot::antigravity_unauthenticated);
-        if antigravity_unauth {
-            if !self.force_shown.remove(p.name()) {
-                self.hidden.remove(p.name());
-                self.force_shown.insert(p.name().to_string());
-            }
-        } else {
-            self.force_shown.remove(p.name());
-            if !self.hidden.remove(p.name()) {
-                self.hidden.insert(p.name().to_string());
-            }
+        if !self.hidden.remove(p.name()) {
+            self.hidden.insert(p.name().to_string());
         }
     }
 
@@ -637,7 +562,7 @@ impl App {
                 .iter()
                 .filter_map(|p| {
                     let slot = self.slots.get(p)?;
-                    let windows = slot.windows(*p);
+                    let windows = slot.windows();
                     let mut width = 13.0 + gap + text_width(p.name().into(), 13.0);
                     if let Some(reset) = windows
                         .get(self.binding(*p).unwrap_or(0))
@@ -1381,51 +1306,6 @@ fn usage_hover(slot: &Slot, precision: usize) -> HoverCard {
     }
 }
 
-fn antigravity_windows(meters: Vec<&Meter>) -> Vec<&Meter> {
-    fn group(m: &Meter) -> Option<&str> {
-        m.label
-            .as_deref()
-            .and_then(|l| l.rsplit_once(' '))
-            .map(|(g, _)| g)
-    }
-    fn fullest<'a>(a: &'a Meter, b: &'a Meter) -> &'a Meter {
-        if b.percent() > a.percent() { b } else { a }
-    }
-    let paired = |m: &&Meter| matches!(header_period(m), Some("5h" | "wk"));
-    let Some(busiest) = meters.iter().copied().reduce(fullest) else {
-        return Vec::new();
-    };
-    if !paired(&busiest) {
-        return vec![busiest];
-    }
-    let in_group = |g| {
-        meters
-            .iter()
-            .copied()
-            .filter(paired)
-            .filter(move |m| group(m) == g)
-    };
-    let chosen = meters
-        .iter()
-        .copied()
-        .filter(paired)
-        .filter(|m| m.percent() == busiest.percent())
-        .map(group)
-        .find(|&g| {
-            let periods: Vec<_> = in_group(g).map(header_period).collect();
-            periods.contains(&Some("5h")) && periods.contains(&Some("wk"))
-        })
-        .unwrap_or_else(|| group(busiest));
-    ["5h", "wk"]
-        .into_iter()
-        .filter_map(|period| {
-            in_group(chosen)
-                .filter(|m| header_period(m) == Some(period))
-                .reduce(fullest)
-        })
-        .collect()
-}
-
 fn header_period(m: &Meter) -> Option<&'static str> {
     let label = m.label.as_deref()?;
     let label = label.strip_suffix(" Limit").unwrap_or(label);
@@ -1561,7 +1441,7 @@ fn provider_block(
 ) {
     let precision = format.precision;
     let meters = slot.meters.as_deref().unwrap_or_default();
-    let personal = slot.windows(p);
+    let personal = slot.windows();
     let single = (!slot.personal).then(|| spend_meter(meters)).flatten();
     let selected = personal.get(binding.unwrap_or(0)).copied();
     let position = binding.map(|b| ease(ui, egui::Id::new(("binding", p.name())), [b as f32])[0]);
@@ -1580,11 +1460,7 @@ fn provider_block(
         if p == Provider::Claude {
             renewal.context_menu(&response);
         }
-        if p == Provider::Antigravity {
-            response.on_hover_ui(|ui| usage_hover(slot, precision).show(ui, p.name()));
-        } else {
-            response.on_hover_text(plan_summary(p, slot));
-        }
+        response.on_hover_text(plan_summary(p, slot));
         if let Some(meter) = selected
             && let Some(reset) = format.reset_label(meter)
         {
@@ -1595,12 +1471,7 @@ fn provider_block(
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(error) = &slot.error {
-                let color = if error.problem == Problem::NotAvailable {
-                    MUTED
-                } else {
-                    ERR
-                };
-                ui.label(RichText::new(error.problem.label()).size(12.0).color(color))
+                ui.label(RichText::new(error.problem.label()).size(12.0).color(ERR))
                     .on_hover_text(&error.detail);
             }
             if !personal.is_empty() {
@@ -2029,7 +1900,7 @@ fn mac_menu(frame: &eframe::Frame, app: &App, zoom: f32, minimized: bool) {
     unsafe {
         bar.popup(
             appkit.ns_view.as_ptr(),
-            &app.available(),
+            &app.found(),
             &app.shown(),
             zoom,
             minimized,
@@ -2095,7 +1966,6 @@ fn load_logos(ctx: &egui::Context) -> HashMap<Provider, egui::TextureHandle> {
                 Provider::Copilot => include_bytes!("../assets/copilot.alpha"),
                 Provider::Claude => include_bytes!("../assets/claude.alpha"),
                 Provider::Codex => include_bytes!("../assets/codex.alpha"),
-                Provider::Antigravity => include_bytes!("../assets/antigravity.alpha"),
             };
             let rgba: Vec<u8> = alpha.iter().flat_map(|&a| [255, 255, 255, a]).collect();
             let image = egui::ColorImage::from_rgba_unmultiplied([LOGO_PX, LOGO_PX], &rgba);
@@ -2107,7 +1977,7 @@ fn load_logos(ctx: &egui::Context) -> HashMap<Provider, egui::TextureHandle> {
 fn logo_color(p: Provider) -> Color32 {
     match p {
         Provider::Claude => Color32::from_rgb(217, 119, 87),
-        Provider::Copilot | Provider::Codex | Provider::Antigravity => TEXT,
+        Provider::Copilot | Provider::Codex => TEXT,
     }
 }
 
@@ -2142,7 +2012,7 @@ fn compact_row(
         ui.label(RichText::new(p.short_name()).size(11.5).color(MUTED));
         let top = bindings
             .get(p)
-            .and_then(|&b| slot.windows(*p).get(b).copied())
+            .and_then(|&b| slot.windows().get(b).copied())
             .or_else(|| {
                 slot.meters
                     .iter()
@@ -2227,7 +2097,6 @@ impl eframe::App for App {
         eframe::set_value(storage, MINIMIZED_KEY, &self.minimized);
         eframe::set_value(storage, RATIOS_KEY, &self.ratios);
         eframe::set_value(storage, HIDDEN_KEY, &self.hidden);
-        eframe::set_value(storage, SHOWN_KEY, &self.force_shown);
     }
 
     /// Runs before every `ui` pass, and is all that runs while the widget is
@@ -2240,7 +2109,7 @@ impl eframe::App for App {
         {
             self.handle_menu(ctx);
             if let Some(bar) = &self.menubar {
-                bar.set_services(&self.available(), &self.shown());
+                bar.set_services(&self.found(), &self.shown());
             }
         }
     }
@@ -2281,7 +2150,6 @@ impl eframe::App for App {
         let zoom = ctx.zoom_factor();
         let minimized = self.minimized;
         let found = self.found();
-        let available = self.available();
         let providers = self.shown();
         let bindings: HashMap<Provider, usize> = providers
             .iter()
@@ -2325,7 +2193,7 @@ impl eframe::App for App {
             #[cfg(not(windows))]
             if !native_menu_available {
                 bg.context_menu(|ui| {
-                    action = egui_menu(ui, &available, &providers, zoom, minimized);
+                    action = egui_menu(ui, &found, &providers, zoom, minimized);
                     if action.is_some() {
                         ui.close();
                     }
@@ -2422,7 +2290,7 @@ impl eframe::App for App {
         if native_menu_available && right_clicked && !egui::Popup::is_any_open(&ctx) {
             #[cfg(windows)]
             {
-                action = native_menu(frame, &available, &providers, zoom, minimized);
+                action = native_menu(frame, &found, &providers, zoom, minimized);
             }
             #[cfg(target_os = "macos")]
             mac_menu(frame, self, zoom, minimized);
@@ -2513,76 +2381,12 @@ mod lookup_tests {
     }
 
     #[test]
-    fn antigravity_shows_both_windows_of_the_busiest_group() {
-        let meter = |label: &str, used| Meter {
-            label: Some(label.into()),
-            used,
-            total: 100.0,
-            unit: Unit::Percent,
-            resets_at: None,
-        };
-        let slot = Slot {
-            personal: true,
-            meters: Some(vec![
-                meter("Gemini Models weekly", 4.0),
-                meter("Gemini Models 5h", 13.0),
-                meter("Claude and GPT models weekly", 0.0),
-                meter("Claude and GPT models 5h", 0.0),
-                meter("Gemini 4 Argon weekly", 0.0),
-            ]),
-            ..Slot::default()
-        };
-        let labels = |slot: &Slot| {
-            slot.windows(Provider::Antigravity)
-                .iter()
-                .map(|m| m.label.clone().unwrap())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(labels(&slot), ["Gemini Models 5h", "Gemini Models weekly"]);
-
-        let with = |meters| Slot {
-            personal: true,
-            meters: Some(meters),
-            ..Slot::default()
-        };
-        let used = |slot: &Slot| {
-            slot.windows(Provider::Antigravity)
-                .iter()
-                .map(|m| m.used)
-                .collect::<Vec<_>>()
-        };
-        let argon = with(vec![
-            meter("Gemini Models weekly", 4.0),
-            meter("Gemini Models 5h", 13.0),
-            meter("Gemini 4 Argon weekly", 50.0),
-        ]);
-        assert_eq!(labels(&argon), ["Gemini 4 Argon weekly"]);
-        let idle = with(vec![
-            meter("Gemini 4 Argon weekly", 0.0),
-            meter("Gemini Models 5h", 0.0),
-            meter("Gemini Models weekly", 0.0),
-        ]);
-        assert_eq!(labels(&idle), ["Gemini Models 5h", "Gemini Models weekly"]);
-        let repeated = with(vec![
-            meter("Gemini Models 5h", 10.0),
-            meter("Gemini Models 5h", 30.0),
-            meter("Gemini Models weekly", 5.0),
-        ]);
-        assert_eq!(used(&repeated), [30.0, 5.0]);
-        let burst = with(vec![
-            meter("Gemini burst", 90.0),
-            meter("Gemini weekly", 10.0),
-        ]);
-        assert_eq!(labels(&burst), ["Gemini burst"]);
-    }
-
-    #[test]
     fn a_failed_refresh_keeps_the_last_reading_unless_the_service_is_gone() {
-        let (mut app, updates, _) = App::for_test(vec![Provider::Antigravity]);
+        let (mut app, updates, _) = App::for_test(vec![Provider::Claude]);
         let send = |at, result| {
             updates
                 .send(Update {
-                    provider: Provider::Antigravity,
+                    provider: Provider::Claude,
                     result,
                     at,
                     started: std::time::Instant::now(),
@@ -2597,7 +2401,7 @@ mod lookup_tests {
             estimated: Vec::new(),
             api_spend: None,
             meters: vec![Meter {
-                label: Some("Gemini 5h".into()),
+                label: Some("5h".into()),
                 used: 25.0,
                 total: 100.0,
                 unit: Unit::Percent,
@@ -2613,7 +2417,7 @@ mod lookup_tests {
             }),
         );
         app.drain();
-        let slot = &app.slots[&Provider::Antigravity];
+        let slot = &app.slots[&Provider::Claude];
         assert_eq!(slot.meters.as_ref().map(Vec::len), Some(1));
         assert_eq!(slot.updated, Some(1));
         assert!(slot.error.is_some());
@@ -2626,7 +2430,7 @@ mod lookup_tests {
             }),
         );
         app.drain();
-        let slot = &app.slots[&Provider::Antigravity];
+        let slot = &app.slots[&Provider::Claude];
         assert!(slot.meters.is_none());
         assert_eq!(slot.updated, Some(3));
         assert!(!slot.visible());
@@ -3253,93 +3057,14 @@ mod display_tests {
     }
 
     #[test]
-    fn antigravity_without_valid_login_is_hidden_by_default_but_in_show() {
-        for problem in [
-            Problem::NotAvailable,
-            Problem::TokenExpired,
-            Problem::TokenRejected,
-        ] {
-            let (mut app, updates, _) =
-                App::for_test(vec![Provider::Copilot, Provider::Antigravity]);
-            app.slots.insert(
-                Provider::Copilot,
-                Slot {
-                    meters: Some(vec![Meter {
-                        label: None,
-                        used: 10.0,
-                        total: 100.0,
-                        unit: Unit::Dollars,
-                        resets_at: None,
-                    }]),
-                    updated: Some(now_unix()),
-                    ..Default::default()
-                },
-            );
-            updates
-                .send(Update {
-                    provider: Provider::Antigravity,
-                    result: Err(FetchError {
-                        problem,
-                        detail: "no login".into(),
-                    }),
-                    at: now_unix(),
-                    started: std::time::Instant::now(),
-                })
-                .unwrap();
-            app.drain();
-
-            assert_eq!(app.found(), [Provider::Copilot]);
-            assert_eq!(app.available(), [Provider::Copilot, Provider::Antigravity]);
-            assert_eq!(app.shown(), [Provider::Copilot]);
-
-            // Ticking Antigravity in Show reveals it, and unticking hides it again
-            // without permanently suppressing auto-show once signed in.
-            app.toggle(Provider::Antigravity);
-            assert_eq!(app.shown(), [Provider::Copilot, Provider::Antigravity]);
-            app.toggle(Provider::Antigravity);
-            assert_eq!(app.shown(), [Provider::Copilot]);
-
-            // Once a valid Antigravity reading arrives, it appears automatically.
-            updates
-                .send(Update {
-                    provider: Provider::Antigravity,
-                    result: Ok(Usage {
-                        personal: true,
-                        plan: Some("Free".into()),
-                        cycle: None,
-                        note: None,
-                        estimated: Vec::new(),
-                        api_spend: None,
-                        meters: vec![Meter {
-                            label: Some("Gemini Models 5h".into()),
-                            used: 20.0,
-                            total: 100.0,
-                            unit: Unit::Percent,
-                            resets_at: None,
-                        }],
-                    }),
-                    at: now_unix(),
-                    started: std::time::Instant::now(),
-                })
-                .unwrap();
-            app.drain();
-            assert_eq!(app.found(), [Provider::Copilot, Provider::Antigravity]);
-            assert_eq!(app.shown(), [Provider::Copilot, Provider::Antigravity]);
-
-            app.toggle(Provider::Antigravity);
-            assert_eq!(app.shown(), [Provider::Copilot]);
-        }
-    }
-
-    #[test]
     fn refresh_provider_and_request_coalescing() {
         let ctx = egui::Context::default();
         let (mut app, _updates, refresh_rx) =
-            App::for_test(vec![Provider::Copilot, Provider::Antigravity]);
+            App::for_test(vec![Provider::Copilot, Provider::Claude]);
 
         app.apply_action(MenuAction::RefreshProvider(Provider::Copilot), &ctx);
         assert!(app.slots[&Provider::Copilot].loading);
-        assert!(!app.slots[&Provider::Antigravity].loading);
+        assert!(!app.slots[&Provider::Claude].loading);
         assert_eq!(
             refresh_rx.try_recv().unwrap(),
             RefreshRequest::One(Provider::Copilot)
@@ -3347,21 +3072,21 @@ mod display_tests {
 
         app.apply_action(MenuAction::Refresh, &ctx);
         assert!(app.slots[&Provider::Copilot].loading);
-        assert!(app.slots[&Provider::Antigravity].loading);
+        assert!(app.slots[&Provider::Claude].loading);
         assert_eq!(refresh_rx.try_recv().unwrap(), RefreshRequest::All);
 
-        let all = [Provider::Copilot, Provider::Claude, Provider::Antigravity];
+        let all = [Provider::Copilot, Provider::Claude];
         assert_eq!(
             collect_refresh_targets(
                 RefreshRequest::One(Provider::Copilot),
                 [
                     RefreshRequest::One(Provider::Copilot),
-                    RefreshRequest::One(Provider::Antigravity),
+                    RefreshRequest::One(Provider::Claude),
                     RefreshRequest::One(Provider::Codex),
                 ],
                 &all,
             ),
-            (vec![Provider::Copilot, Provider::Antigravity], false)
+            (vec![Provider::Copilot, Provider::Claude], false)
         );
         assert_eq!(
             collect_refresh_targets(
@@ -3530,11 +3255,6 @@ mod display_tests {
                 ("Copilot", true, Some(MenuAction::Toggle(Provider::Copilot))),
                 ("Claude", true, Some(MenuAction::Toggle(Provider::Claude))),
                 ("Codex", false, Some(MenuAction::Toggle(Provider::Codex))),
-                (
-                    "Antigravity",
-                    false,
-                    Some(MenuAction::Toggle(Provider::Antigravity)),
-                ),
             ]
         );
 
@@ -3552,27 +3272,21 @@ mod display_tests {
             ]
         );
 
-        // When only Antigravity is shown, View usage is omitted (it has no usage URL).
-        let agy_only = unsafe {
-            let menu = win_menu::build(
-                &[Provider::Antigravity],
-                &[Provider::Antigravity],
-                1.0,
-                true,
-            );
+        let all_hidden = unsafe {
+            let menu = win_menu::build(&Provider::ALL, &[], 1.0, true);
             let entries = dump(menu);
             win_menu::DestroyMenu(menu);
             entries
         };
-        assert!(agy_only.iter().all(|e| e.label != "View usage"));
-        assert!(agy_only.iter().any(|e| e.label == "Maximize"));
+        assert!(all_hidden.iter().all(|e| e.label != "View usage"));
+        assert!(all_hidden.iter().any(|e| e.label == "Maximize"));
     }
 
     #[test]
     fn primary_windows_keep_scoped_caps_and_renewals_in_hover_text() {
         let slot = personal_slot();
         assert_eq!(
-            slot.windows(Provider::Claude)
+            slot.windows()
                 .iter()
                 .map(|m| m.label.as_deref().unwrap())
                 .collect::<Vec<_>>(),
@@ -3657,168 +3371,13 @@ mod display_tests {
     }
 
     #[test]
-    fn antigravity_row_shows_both_windows_without_clipping() {
-        let provider = Provider::Antigravity;
-        // Half a minute past the mark, so countdowns read the same when drawn.
-        let at = now_unix() + 6 * 86_400 + 30;
-        let soon = now_unix() + 3600 + 30;
-        let (mut app, _, _) = App::for_test(vec![provider]);
-        app.format.precision = 2;
-        app.slots.insert(
-            provider,
-            Slot {
-                personal: true,
-                meters: Some(vec![window("Gemini 4 Argon weekly", 50.0, at)]),
-                ..Slot::default()
-            },
-        );
-        let ctx = egui::Context::default();
-        let mut output = ctx.run_ui(Default::default(), |_| {
-            assert_eq!(app.card_width(&ctx, &[provider]), WIDTH);
-        });
-        output.textures_delta.clear();
-
-        for (weekly_date, session_used, session_pct, reset) in [
-            (true, 0.0, "0.00%", reset_date_time(at, false)),
-            (false, 0.0, "0.00%", window_until(at)),
-            (true, 75.0, "75.00%", window_until(soon)),
-        ] {
-            let (mut app, _, _) = App::for_test(vec![provider]);
-            app.format.weekly_reset_date = weekly_date;
-            app.format.precision = 2;
-            app.slots.insert(
-                provider,
-                Slot {
-                    personal: true,
-                    meters: Some(vec![
-                        window("Gemini Models weekly", 0.44, at),
-                        window("Claude and GPT models weekly", 0.0, at),
-                        window("Gemini Models 5h", session_used, soon),
-                    ]),
-                    ..Slot::default()
-                },
-            );
-            let ctx = egui::Context::default();
-            let width = std::cell::Cell::new(0.0);
-            let mut output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        Pos2::ZERO,
-                        Vec2::new(500.0, 60.0),
-                    )),
-                    ..Default::default()
-                },
-                |root| {
-                    width.set(app.card_width(&ctx, &[provider]));
-                    egui::CentralPanel::default()
-                        .frame(egui::Frame::NONE.inner_margin(MARGIN))
-                        .show(root, |ui| {
-                            ui.vertical(|ui| {
-                                ui.set_width(width.get() - 2.0 * f32::from(MARGIN));
-                                provider_block(
-                                    ui,
-                                    provider,
-                                    &app.slots[&provider],
-                                    app.format,
-                                    &mut RenewalButton {
-                                        running: false,
-                                        error: None,
-                                        clicked: false,
-                                        cancelled: false,
-                                        raise_clicked: false,
-                                    },
-                                    &HashMap::new(),
-                                    app.binding(provider),
-                                );
-                            });
-                        });
-                },
-            );
-            assert!(width.get() >= WIDTH);
-            let viewport = egui::Rect::from_min_size(Pos2::ZERO, Vec2::new(width.get(), 60.0));
-            output.textures_delta.clear();
-            let mut labels = Vec::new();
-            let mut tracks = Vec::new();
-            for shape in &output.shapes {
-                match &shape.shape {
-                    Shape::Text(t) => {
-                        let bounds = t.galley.rect.translate(t.pos.to_vec2());
-                        assert!(
-                            shape.clip_rect.intersect(viewport).contains_rect(bounds),
-                            "{} {bounds:?} clip {:?} view {viewport:?}",
-                            t.galley.job.text,
-                            shape.clip_rect
-                        );
-                        labels.push((t.galley.job.text.as_str(), bounds));
-                    }
-                    Shape::Rect(r) if r.fill == TRACK => tracks.push(r.rect),
-                    _ => {}
-                }
-            }
-            labels.sort_by(|a, b| a.1.left().total_cmp(&b.1.left()));
-            assert_eq!(
-                labels.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
-                [
-                    "Antigravity",
-                    &format!("({reset})"),
-                    session_pct,
-                    "5h",
-                    "|",
-                    "0.44%",
-                    "wk"
-                ]
-            );
-            let [track] = tracks.as_slice() else {
-                panic!("expected one progress bar")
-            };
-            for pair in labels.windows(2) {
-                let (left, right) = (pair[0].1, pair[1].1);
-                assert!(
-                    left.right() <= right.left()
-                        && left.bottom() > right.top()
-                        && right.bottom() > left.top()
-                );
-            }
-            assert!(labels.iter().all(|(_, rect)| rect.bottom() <= track.top()));
-            assert!(viewport.contains_rect(*track));
-
-            let mut compact = ctx.run_ui(Default::default(), |root| {
-                egui::CentralPanel::default().show(root, |ui| {
-                    ui.horizontal(|ui| {
-                        compact_row(
-                            ui,
-                            &[provider],
-                            &app.slots,
-                            &HashMap::new(),
-                            2,
-                            &HashMap::new(),
-                            "",
-                        )
-                    });
-                });
-            });
-            compact.textures_delta.clear();
-            let busiest = if session_used > 0.44 {
-                session_pct
-            } else {
-                "0.44%"
-            };
-            assert_eq!(rendered_text(&compact), ["AGY", busiest]);
-            assert_eq!(
-                usage_hover(&app.slots[&provider], 2).rows[0].label,
-                "Gemini Models weekly"
-            );
-        }
-    }
-
-    #[test]
     fn refresh_and_renewal_icons_keep_header_width_and_weekly_reset_visible() {
         let ctx = egui::Context::default();
         let (mut app, _, _) = App::for_test(vec![Provider::Claude]);
         app.slots.insert(Provider::Claude, personal_slot());
         assert_eq!(app.binding(Provider::Claude), Some(1));
         let slot = &app.slots[&Provider::Claude];
-        let at = slot.windows(Provider::Claude)[1].resets_at.unwrap();
+        let at = slot.windows()[1].resets_at.unwrap();
         let date = chrono::Local.timestamp_opt(at, 0).single().unwrap();
         let expected = format!("({})", date.format("%a %-I:%M%P"));
         let mut idle_width = None;

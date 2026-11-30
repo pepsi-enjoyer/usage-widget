@@ -56,9 +56,6 @@ enabled = true
 # from this machine's Codex token use (shown with "~"; it can't see Codex cloud
 # or other devices, so the decimals are a guess).
 estimate = false
-
-[antigravity]
-enabled = true
 "#;
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -72,7 +69,9 @@ pub struct Config {
     pub copilot: Service,
     pub claude: Claude,
     pub codex: Codex,
-    pub antigravity: Service,
+    /// Accept the retired provider's settings when loading an older config.
+    #[serde(rename = "antigravity")]
+    _antigravity: Option<toml::Value>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
@@ -158,7 +157,7 @@ impl Default for Config {
             copilot: Service::default(),
             claude: Claude::default(),
             codex: Codex::default(),
-            antigravity: Service::default(),
+            _antigravity: None,
         }
     }
 }
@@ -187,7 +186,6 @@ impl Config {
             Provider::Copilot => self.copilot.enabled,
             Provider::Claude => self.claude.enabled,
             Provider::Codex => self.codex.enabled,
-            Provider::Antigravity => self.antigravity.enabled,
         }
     }
 
@@ -384,6 +382,21 @@ mod tests {
             toml::from_str::<Config>(TEMPLATE).unwrap(),
             Config::default()
         );
+    }
+
+    #[test]
+    fn ignores_legacy_antigravity_settings_and_keeps_other_provider_choices() {
+        for enabled in [true, false] {
+            let (config, error) = parse(&format!(
+                "[antigravity]\nenabled = {enabled}\n[codex]\nenabled = false"
+            ));
+            assert_eq!(error, None);
+            let providers: Vec<_> = Provider::ALL
+                .into_iter()
+                .filter(|&p| config.enabled(p))
+                .collect();
+            assert_eq!(providers, [Provider::Copilot, Provider::Claude]);
+        }
     }
 
     #[test]
