@@ -554,7 +554,8 @@ impl App {
         self.slots.values().filter_map(|s| s.updated).max()
     }
 
-    /// Fit the readings and reset label; status icons use the existing logo space.
+    /// Fit the readings and reset label; status icons use the existing logo space
+    /// and error labels truncate into whatever room is left.
     fn card_width(&self, ctx: &egui::Context, shown: &[Provider]) -> f32 {
         let gap = self.format.header.spacing_size;
         ctx.fonts_mut(|fonts| {
@@ -603,9 +604,6 @@ impl App {
                                     12.0,
                                 );
                         }
-                    }
-                    if let Some(e) = &slot.error {
-                        width += gap + text_width(e.problem.label().into(), 12.0);
                     }
                     Some(width + 2.0 * f32::from(MARGIN) + 4.0)
                 })
@@ -1449,14 +1447,18 @@ fn provider_block(
             }
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if let Some(error) = &slot.error {
-                ui.label(RichText::new(error.problem.label()).size(12.0).color(ERR))
-                    .on_hover_text(&error.detail);
-            }
             if !personal.is_empty() {
                 windows(ui, &personal, &weights, slot, precision);
             } else if let Some(m) = single {
                 amounts(ui, m, 12.0, precision, false);
+            }
+            // The error takes only the room left, so it never widens the widget.
+            if let Some(error) = &slot.error {
+                ui.add(
+                    egui::Label::new(RichText::new(error.problem.label()).size(12.0).color(ERR))
+                        .truncate(),
+                )
+                .on_hover_text(&error.detail);
             }
         });
     });
@@ -3444,6 +3446,87 @@ mod display_tests {
             );
             assert!(rendered_text(&output).contains(&expected));
             output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn error_labels_fit_the_header_without_widening_the_widget() {
+        let ctx = egui::Context::default();
+        let (mut app, _, _) = App::for_test(vec![Provider::Claude]);
+        // Not Available hides the service, so it never shares a header.
+        let problems = [
+            Problem::TokenExpired,
+            Problem::TokenRejected,
+            Problem::RateLimited,
+            Problem::Connection,
+            Problem::Service,
+            Problem::BadResponse,
+            Problem::Other,
+        ];
+        for meters in [true, false] {
+            let mut slot = personal_slot();
+            if !meters {
+                slot.meters = None;
+            }
+            app.slots.insert(Provider::Claude, slot);
+            let mut clean_width = None;
+            for problem in [None].into_iter().chain(problems.map(Some)) {
+                app.slots.get_mut(&Provider::Claude).unwrap().error =
+                    problem.map(|problem| FetchError {
+                        problem,
+                        detail: "detail".into(),
+                    });
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(500.0, 300.0),
+                        )),
+                        ..Default::default()
+                    },
+                    |root| {
+                        let width = app.card_width(&ctx, &app.shown());
+                        assert_eq!(width, *clean_width.get_or_insert(width), "{problem:?}");
+                        egui::CentralPanel::default()
+                            .frame(egui::Frame::NONE.inner_margin(MARGIN))
+                            .show(root, |ui| {
+                                let mut renewal = RenewalButton {
+                                    running: false,
+                                    error: None,
+                                    clicked: false,
+                                    cancelled: false,
+                                    raise_clicked: false,
+                                };
+                                let response = ui.vertical(|ui| {
+                                    ui.set_width(width - 2.0 * f32::from(MARGIN));
+                                    provider_block(
+                                        ui,
+                                        Provider::Claude,
+                                        &app.slots[&Provider::Claude],
+                                        TextFormat::default(),
+                                        &mut renewal,
+                                        &HashMap::new(),
+                                        Some(1),
+                                    );
+                                });
+                                assert!(
+                                    response.response.rect.width() + 2.0 * f32::from(MARGIN)
+                                        <= width + 1.0,
+                                    "{problem:?}"
+                                );
+                                assert!(response.response.rect.height() < 45.0, "{problem:?}");
+                            });
+                    },
+                );
+                let text = rendered_text(&output);
+                if let Some(problem) = problem {
+                    assert!(text.iter().any(|t| t == problem.label()), "{text:?}");
+                }
+                if meters {
+                    assert!(text.iter().any(|t| t == "wk"), "{text:?}");
+                }
+                output.textures_delta.clear();
+            }
         }
     }
 
