@@ -59,6 +59,7 @@ const META: Color32 = Color32::from_rgb(150, 155, 165);
 const MUTED: Color32 = Color32::from_gray(135);
 const LIGHT: Color32 = Color32::from_gray(175);
 const TRACK: Color32 = Color32::from_gray(58);
+const WARN: Color32 = Color32::from_rgb(232, 175, 64);
 const ERR: Color32 = Color32::from_rgb(235, 110, 110);
 /// Background of a hover card, a step lighter than the widget so it reads as raised.
 const CARD: Color32 = Color32::from_rgb(38, 41, 50);
@@ -81,6 +82,7 @@ struct Slot {
     personal: bool,
     plan: Option<String>,
     cycle: Option<Cycle>,
+    renewal_problem: Option<String>,
     note: Option<String>,
     estimated: Vec<String>,
     api_spend: Option<f64>,
@@ -443,6 +445,7 @@ impl App {
                             .is_none_or(|applied| u.started > applied)
                     {
                         slot.cycle = usage.cycle;
+                        slot.renewal_problem = usage.renewal_problem;
                     }
                     slot.note = usage.note;
                     slot.estimated = usage.estimated;
@@ -474,6 +477,7 @@ impl App {
                         self.renewal_applied_at = Some(std::time::Instant::now());
                         if let Some(slot) = self.slots.get_mut(&Provider::Claude) {
                             slot.cycle = Some(cycle);
+                            slot.renewal_problem = None;
                         }
                         self.refresh_now();
                     }
@@ -1038,7 +1042,7 @@ fn level_color(percent: f64) -> Color32 {
     if percent < 60.0 {
         Color32::from_rgb(82, 190, 128)
     } else if percent < 85.0 {
-        Color32::from_rgb(232, 175, 64)
+        WARN
     } else {
         Color32::from_rgb(230, 88, 88)
     }
@@ -1265,6 +1269,7 @@ fn usage_hover(slot: &Slot, precision: usize) -> HoverCard {
         })
         .collect();
     let mut notes: Vec<String> = slot.note.iter().cloned().collect();
+    notes.extend(slot.renewal_problem.iter().cloned());
     if !slot.estimated.is_empty() {
         notes.push(ESTIMATE_NOTE.into());
     }
@@ -1540,11 +1545,12 @@ impl RenewalButton<'_> {
                 "Looking up renewal — {RENEWAL_SIGN_IN}. Right-click for options."
             ));
         } else {
-            let tooltip = self.error.map_or_else(
-                || RENEWAL_LOOKUP_LABEL.to_string(),
-                |error| format!("Renewal lookup failed: {error}\nClick to retry"),
-            );
-            self.clicked |= refresh_button(ui, &tooltip, self.error.is_some());
+            let (tooltip, color) = match (self.error, &slot.renewal_problem) {
+                (Some(e), _) => (format!("Renewal lookup failed: {e}\nClick to retry"), ERR),
+                (_, Some(problem)) => (format!("{RENEWAL_LOOKUP_LABEL}\n{problem}"), WARN),
+                _ => (RENEWAL_LOOKUP_LABEL.to_string(), MUTED),
+            };
+            self.clicked |= refresh_button(ui, &tooltip, color);
         }
     }
 
@@ -2028,15 +2034,13 @@ fn compact_row(
 }
 
 /// A small circular-arrow refresh button drawn with the painter (no icon font needed).
-fn refresh_button(ui: &mut egui::Ui, tooltip: &str, error: bool) -> bool {
+fn refresh_button(ui: &mut egui::Ui, tooltip: &str, color: Color32) -> bool {
     let size = 11.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(size + 2.0), Sense::click());
-    let color = if error {
-        ERR
-    } else if resp.hovered() {
+    let color = if color == MUTED && resp.hovered() {
         TEXT
     } else {
-        MUTED
+        color
     };
     let c = rect.center();
     let r = size * 0.38;
@@ -2068,9 +2072,12 @@ fn refresh_button(ui: &mut egui::Ui, tooltip: &str, error: bool) -> bool {
     ui.painter()
         .add(Shape::convex_polygon(tri, color, Stroke::NONE));
 
-    resp.on_hover_text(tooltip)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    resp.on_hover_ui(|ui| {
+        ui.set_max_width(ui.ctx().viewport_rect().width() - 2.0 * f32::from(MARGIN));
+        ui.add(egui::Label::new(tooltip).wrap());
+    })
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
 }
 
 impl eframe::App for App {
@@ -2229,7 +2236,7 @@ impl eframe::App for App {
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if refresh_button(ui, "Refresh now", false) {
+                        if refresh_button(ui, "Refresh now", MUTED) {
                             refresh = true;
                         }
                         let updated = self
@@ -2344,6 +2351,7 @@ mod lookup_tests {
                         personal: false,
                         plan: None,
                         cycle: None,
+                        renewal_problem: None,
                         note: None,
                         estimated: Vec::new(),
                         api_spend: None,
@@ -2384,6 +2392,7 @@ mod lookup_tests {
             personal: true,
             plan: None,
             cycle: None,
+            renewal_problem: None,
             note: None,
             estimated: Vec::new(),
             api_spend: None,
@@ -2428,6 +2437,10 @@ mod lookup_tests {
         let stale_started = std::time::Instant::now();
         let (lookup_tx, lookup_rx) = mpsc::channel();
         let (mut app, updates, refresh_rx) = App::for_test(vec![Provider::Claude]);
+        app.slots
+            .get_mut(&Provider::Claude)
+            .unwrap()
+            .renewal_problem = Some("old renewal warning".into());
         app.renewal_lookup = Some(renewal_lookup::Lookup::from_receiver(lookup_rx));
         lookup_tx
             .send(Ok(Cycle {
@@ -2438,6 +2451,7 @@ mod lookup_tests {
             .unwrap();
         app.drain();
         assert!(app.renewal_lookup.is_none());
+        assert!(app.slots[&Provider::Claude].renewal_problem.is_none());
         assert_eq!(
             app.slots[&Provider::Claude].cycle.as_ref().unwrap().at,
             1_790_000_000
@@ -2451,6 +2465,7 @@ mod lookup_tests {
                     personal: false,
                     plan: None,
                     cycle: None,
+                    renewal_problem: Some("old renewal warning".into()),
                     note: None,
                     estimated: vec![],
                     api_spend: None,
@@ -2461,6 +2476,7 @@ mod lookup_tests {
             })
             .unwrap();
         app.drain();
+        assert!(app.slots[&Provider::Claude].renewal_problem.is_none());
         assert_eq!(
             app.slots[&Provider::Claude].cycle.as_ref().unwrap().at,
             1_790_000_000
@@ -2488,7 +2504,16 @@ fn print_usage() {
     let mut services = serde_json::Map::new();
     for provider in Provider::ALL.into_iter().filter(|p| config.enabled(*p)) {
         let result = match provider.fetch(&config) {
-            Ok(usage) => serde_json::json!({ "usage": usage }),
+            Ok(mut usage) => {
+                if let Some(e) = usage.renewal_problem.take() {
+                    usage.note = Some(
+                        usage
+                            .note
+                            .map_or(format!("renewal: {e}"), |n| format!("{n} · renewal: {e}")),
+                    );
+                }
+                serde_json::json!({ "usage": usage })
+            }
             Err(error) => serde_json::json!({
                 "error": error.problem.label(),
                 "detail": error.detail,
@@ -3347,6 +3372,7 @@ mod display_tests {
                         personal: true,
                         plan: Some(plan.into()),
                         cycle: None,
+                        renewal_problem: None,
                         note: None,
                         estimated: vec!["5h".into()],
                         api_spend: None,
@@ -3376,6 +3402,44 @@ mod display_tests {
     }
 
     #[test]
+    fn expired_renewal_only_appears_on_hover() {
+        let ctx = widget_ctx();
+        let (mut app, _, _) = App::for_test(vec![Provider::Claude]);
+        let mut slot = personal_slot();
+        let warning =
+            providers::manual_claude_cycle("2000-01-01", chrono::Local::now().date_naive())
+                .unwrap_err();
+        slot.cycle = None;
+        slot.renewal_problem = Some(warning.clone());
+        assert!(usage_hover(&slot, 2).notes.contains(&warning));
+        app.slots.insert(Provider::Claude, slot);
+
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut draw = |time, events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        Pos2::ZERO,
+                        Vec2::new(WIDTH, 80.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |root| eframe::App::ui(&mut app, root, &mut frame),
+            );
+            output.textures_delta.clear();
+            rendered_text(&output).join(" ")
+        };
+        draw(0.0, vec![]);
+        let icon = Vec2::splat(f32::from(MARGIN) + 6.5).to_pos2();
+        let idle = draw(1.0, vec![egui::Event::PointerMoved(icon)]);
+        assert!(!idle.contains(&warning));
+        draw(2.0, vec![]);
+        assert!(draw(3.0, vec![]).contains(&warning));
+    }
+
+    #[test]
     fn refresh_and_renewal_icons_keep_header_width_and_weekly_reset_visible() {
         let ctx = egui::Context::default();
         let (mut app, _, _) = App::for_test(vec![Provider::Claude]);
@@ -3398,6 +3462,7 @@ mod display_tests {
             slot.loading = loading;
             if missing_renewal {
                 slot.cycle = None;
+                slot.renewal_problem = Some("the renewal date has passed".into());
             }
             let mut output = ctx.run_ui(
                 egui::RawInput {
