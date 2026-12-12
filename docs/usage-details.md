@@ -41,7 +41,8 @@ for the percentage. These settings apply to the expanded widget on Windows and m
 
 `claude.renewal_date` uses your local calendar date and overrides browser lookup.
 Update it after each renewal; the widget does not assume a monthly billing schedule.
-An invalid or past date shows a note while usage meters keep working.
+If the date is invalid or has passed, hover over the amber arrow beside **Claude**
+for details or click it to look up the next date.
 
 ### Look up Claude's renewal date
 

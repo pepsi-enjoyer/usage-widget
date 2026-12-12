@@ -181,6 +181,8 @@ pub struct Usage {
     pub plan: Option<String>,
     /// When the plan renews or its quota resets.
     pub cycle: Option<Cycle>,
+    #[serde(skip)]
+    pub renewal_problem: Option<String>,
     /// Caveat about the data, e.g. that it is old because of rate limiting.
     pub note: Option<String>,
     /// Labels of meters whose values include a local estimate (see `estimate`).
@@ -628,6 +630,7 @@ fn copilot() -> Result<Usage, FetchError> {
         plan: copilot_plan(&json),
         api_spend: None,
         cycle,
+        renewal_problem: None,
         note: None,
         estimated: Vec::new(),
         meters: copilot_meters(&json)?,
@@ -1098,11 +1101,7 @@ fn claude_usage(
     );
     let (cycle, renewal_problem) =
         claude_renewal(config, state, now, &meters, org.as_deref(), plan.as_deref());
-    // Say why the renewal date is missing, but only when there is none to show.
-    let note = match renewal_problem.filter(|_| cycle.is_none()) {
-        Some(e) => Some(note.map_or(format!("renewal: {e}"), |n| format!("{n} · renewal: {e}"))),
-        None => note,
-    };
+    let renewal_problem = renewal_problem.filter(|_| cycle.is_none());
     let note = match history_problem {
         Some(e) => Some(note.map_or_else(|| e.clone(), |n| format!("{n} · {e}"))),
         None => note,
@@ -1113,6 +1112,7 @@ fn claude_usage(
             .is_some_and(|p| p == "Pro" || p.starts_with("Max")),
         plan,
         cycle,
+        renewal_problem,
         note,
         estimated,
         api_spend: week_api_spend(&meters, crate::claude_estimate::week_spend),
@@ -1217,7 +1217,7 @@ pub(crate) fn manual_claude_cycle(date: &str, today: chrono::NaiveDate) -> Resul
         .filter(|d| d.format("%Y-%m-%d").to_string() == date)
         .ok_or("set claude.renewal_date to a valid YYYY-MM-DD date")?;
     if parsed < today {
-        return Err("the renewal date has passed; use the refresh icon beside Claude to look it up again, or update claude.renewal_date".into());
+        return Err("the renewal date has passed · update claude.renewal_date".into());
     }
     let at = Local
         .from_local_datetime(&parsed.and_hms_opt(0, 0, 0).unwrap())
@@ -1544,6 +1544,7 @@ fn codex_once(estimate: bool) -> Result<Usage, FetchError> {
                 personal: false,
                 plan,
                 cycle,
+                renewal_problem: None,
                 note: None,
                 estimated: Vec::new(),
                 api_spend: None,
@@ -1586,6 +1587,7 @@ fn codex_once(estimate: bool) -> Result<Usage, FetchError> {
         personal,
         plan,
         cycle,
+        renewal_problem: None,
         note,
         estimated,
         api_spend: week_api_spend(&meters, crate::codex_estimate::week_spend),
@@ -2128,6 +2130,35 @@ mod tests {
             claude_note(now, None, Some(now - 1800), &mixed, 0, None).as_deref(),
             Some("30m old")
         );
+    }
+
+    #[test]
+    fn expired_renewal_does_not_turn_into_a_usage_warning() {
+        let config = crate::config::Claude {
+            api: false,
+            renewal_date: Some("2000-01-01".into()),
+            ..Default::default()
+        };
+        let mut state = ClaudeState {
+            account_since: i64::MAX,
+            last: Some(Snapshot {
+                at: now_unix() - 1800,
+                usage: serde_json::json!({ "five_hour": { "utilization": 25 } }),
+                account: None,
+            }),
+            ..Default::default()
+        };
+        let usage = claude_usage(
+            &config,
+            Ok(Value::Null),
+            ClaudeCodeState::default(),
+            &mut state,
+        )
+        .unwrap();
+        assert!(usage.cycle.is_none());
+        assert!(usage.renewal_problem.unwrap().contains("date has passed"));
+        assert_eq!(usage.note.as_deref(), Some("30m old"));
+        assert_eq!(usage.meters[0].used, 25.0);
     }
 
     #[test]
