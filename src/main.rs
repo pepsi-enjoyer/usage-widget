@@ -2557,17 +2557,22 @@ usage: usage-widget [usage | prices | config | --startup | --no-startup]"
 
     update::cleanup();
     let (config, config_error) = config::load();
+    let viewport = ViewportBuilder::default()
+        .with_app_id("usage-widget")
+        .with_title("Usage")
+        .with_inner_size([WIDTH, 180.0])
+        .with_decorations(false)
+        .with_transparent(cfg!(target_os = "macos"))
+        .with_always_on_top()
+        .with_taskbar(false)
+        .with_resizable(false);
+    // Accessory apps have no Dock entry. Skip eframe's default 512px app icon.
+    // The menu bar uses its own template image.
+    #[cfg(target_os = "macos")]
+    let viewport = viewport.with_icon(egui::IconData::default());
     let options = eframe::NativeOptions {
         persist_window: true,
-        viewport: ViewportBuilder::default()
-            .with_app_id("usage-widget")
-            .with_title("Usage")
-            .with_inner_size([WIDTH, 180.0])
-            .with_decorations(false)
-            .with_transparent(cfg!(target_os = "macos"))
-            .with_always_on_top()
-            .with_taskbar(false)
-            .with_resizable(false),
+        viewport,
         // An accessory app: no Dock icon or Cmd+Tab entry; the menu bar icon
         // stands in for them.
         #[cfg(target_os = "macos")]
